@@ -9,6 +9,7 @@ import { loadMarketContextSettings } from '@/lib/ai/market-context-config'
 import { cacheTags } from '@/lib/cache-tags'
 import { EventRepository } from '@/lib/db/queries/event'
 import { EVENT_NOT_FOUND, getEventPageCacheLife, isFinalEventPageStatus } from '@/lib/event-page-cache'
+import { createEventPageReadTracker } from '@/lib/event-page-read-tracker'
 import { resolveSportsEventGroupPayload } from '@/lib/sports-event-group'
 import { loadRuntimeThemeState } from '@/lib/theme-settings'
 import 'server-only'
@@ -32,23 +33,19 @@ export async function resolveCanonicalEventSlugFromSportsPath(
   eventSlug: string,
   leagueSlug?: string | null,
 ) {
+  'use cache'
+  cacheTag(cacheTags.eventsList, cacheTags.sportsMenuStructure)
   const { data, error } = await EventRepository.getCanonicalEventSlugBySportsPath(sportSlug, eventSlug, leagueSlug)
   if (error && error !== EVENT_NOT_FOUND) {
     throw new Error('Failed to resolve sports event route')
   }
   if (!data?.slug) {
+    cacheLife(getEventPageCacheLife())
     return null
   }
-
+  cacheTag(cacheTags.event(data.slug))
+  cacheLife('max')
   return data.slug
-}
-
-async function getEventTitleBySlug(eventSlug: string, locale: SupportedLocale) {
-  const { data, error } = await EventRepository.getEventTitleBySlug(eventSlug, locale)
-  if (error && error !== EVENT_NOT_FOUND) {
-    throw new Error('Failed to load event title')
-  }
-  return data?.title ?? null
 }
 
 export async function getEventRouteBySlug(eventSlug: string, marketSlug?: string) {
@@ -72,11 +69,18 @@ export async function loadEventPagePublicContentData(
 
   let isDegraded = false
   let liveChartLoadFailed = false
+  const track = createEventPageReadTracker()
   const [marketContextSettings, eventResult] = await Promise.all([
-    loadMarketContextSettings(),
-    EventRepository.getEventBySlug(eventSlug, '', locale, 'page', () => {
-      isDegraded = true
-      liveChartLoadFailed = true
+    track('market-context-settings', loadMarketContextSettings),
+    track('event-content', async () => {
+      const result = await EventRepository.getEventBySlug(eventSlug, '', locale, 'page', () => {
+        isDegraded = true
+        liveChartLoadFailed = true
+      })
+      if (result.error && result.error !== EVENT_NOT_FOUND) {
+        throw new Error('Failed to load event content')
+      }
+      return result
     }),
   ])
 
@@ -85,9 +89,6 @@ export async function loadEventPagePublicContentData(
   const { data: rawEvent, error } = eventResult
   if (error || !rawEvent) {
     cacheLife(getEventPageCacheLife())
-    if (error && error !== EVENT_NOT_FOUND) {
-      throw new Error('Failed to load event content')
-    }
     return null
   }
 
@@ -152,11 +153,25 @@ export async function loadEventPageShellData(
   locale: SupportedLocale,
   marketSlug?: string,
 ): Promise<EventPageShellData> {
-  const [route, title, runtimeTheme] = await Promise.all([
-    getEventRouteBySlug(eventSlug, marketSlug),
-    getEventTitleBySlug(eventSlug, locale),
-    loadRuntimeThemeState(),
+  const track = createEventPageReadTracker()
+  const [route, runtimeTheme] = await Promise.all([
+    track('event-route', () => getEventRouteBySlug(eventSlug, marketSlug)),
+    track('runtime-theme', loadRuntimeThemeState),
   ])
+
+  let title = route?.title ?? null
+  if (route && locale !== DEFAULT_LOCALE) {
+    const localized = await EventRepository.getLocalizedEventTitleById(
+      route.id,
+      eventSlug,
+      locale,
+      isFinalEventPageStatus(route.status),
+    )
+    if (localized.error) {
+      throw new Error('Failed to load event title')
+    }
+    title = localized.data ?? title
+  }
 
   return {
     route,
